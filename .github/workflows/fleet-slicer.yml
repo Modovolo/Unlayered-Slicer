@@ -29,34 +29,51 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Resolve immutable input keys
         id: keys
-        env:
-          DEPS_KEY: ${{ hashFiles('deps/**', 'cmake/**', 'Dockerfile.slicer') }}
-          ENGINE_KEY: ${{ hashFiles('src/**', 'deps_src/**', 'resources/**', 'localization/**', 'CMakeLists.txt', 'version.inc', 'scripts/**', 'tests/**', 'tools/**') }}
+        shell: bash
         run: |
-          echo "deps=ghcr.io/modovolo/unlayered-slicer:deps-$DEPS_KEY" >> "$GITHUB_OUTPUT"
-          echo "engine=ghcr.io/modovolo/unlayered-slicer:engine-$DEPS_KEY-$ENGINE_KEY" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          # Git tree entries capture path, content and executable mode.
+          repo=ghcr.io/modovolo/unlayered-slicer
+          deps_key=$(git ls-tree -z HEAD -- Dockerfile.slicer Dockerfile.slicer.dockerignore .dockerignore deps cmake | sha256sum | cut -c1-40)
+          engine_key=$(git ls-tree -z HEAD -- CMakeLists.txt version.inc LICENSE.txt src deps_src resources localization scripts tests tools | sha256sum | cut -c1-40)
+          deps="$repo:deps-$deps_key"
+          engine="$repo:engine-$deps_key-$engine_key"
+          {
+            echo "deps_key=$deps_key"
+            echo "deps=$deps"
+            echo "engine=$engine"
+            if docker buildx imagetools inspect "$engine" >/dev/null 2>&1; then
+              echo 'engine_hit=true'
+            elif docker buildx imagetools inspect "$deps" >/dev/null 2>&1; then
+              echo 'deps_hit=true'
+            fi
+          } >> "$GITHUB_OUTPUT"
       - name: Restore compiler cache
+        if: steps.keys.outputs.engine_hit != 'true'
         uses: actions/cache@v4
         with:
           path: compiler-cache
           key: unlayered-compiler-amd64-clang-${{ github.run_id }}
           restore-keys: unlayered-compiler-amd64-clang-
       - uses: reproducible-containers/buildkit-cache-dance@v3
+        if: steps.keys.outputs.engine_hit != 'true'
         with:
           builder: ${{ steps.buildx.outputs.name }}
           cache-map: '{"compiler-cache": "/compiler-cache"}'
       - name: Publish dependencies independently
+        if: steps.keys.outputs.engine_hit != 'true' && steps.keys.outputs.deps_hit != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile.slicer
           target: deps
-          build-args: DEPS_CACHE_KEY=${{ hashFiles('deps/**', 'cmake/**', 'Dockerfile.slicer') }}
+          build-args: DEPS_CACHE_KEY=${{ steps.keys.outputs.deps_key }}
           push: true
           tags: ${{ steps.keys.outputs.deps }}
           cache-from: type=registry,ref=ghcr.io/modovolo/unlayered-slicer:deps-cache
           cache-to: type=registry,ref=ghcr.io/modovolo/unlayered-slicer:deps-cache,mode=max
       - name: Publish compiled engine independently
+        if: steps.keys.outputs.engine_hit != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
